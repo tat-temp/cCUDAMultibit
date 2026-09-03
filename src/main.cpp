@@ -101,7 +101,56 @@ int main(int argc, char** argv) {
 #endif
         }
 
-        if (argc < 4) { fprintf(stderr, "usage: mbcrack <hash|file> -a 3 <mask> [opts]  |  mbcrack --benchmark [N] [-d dev]\n"); return 2; }
+        // --crack-bench [candidates] [-d dev]: time the REAL cuda_crack loop (sync/readback/print
+        // and all) over a synthetic non-matching target. `found` stays 0, so the loop runs to
+        // exhaustion -> this measures host-loop overhead against the kernel-only --benchmark ceiling.
+        for (int i = 1; i < argc; i++) {
+            if (std::string(argv[i]) != "--crack-bench") continue;
+#ifdef USE_CUDA
+            uint64_t bench_count = 100000000000ull;   // ~1e11 candidates (override: --crack-bench <N>)
+            int dev = 0;
+            for (int j = 1; j < argc; j++) {
+                std::string a = argv[j];
+                if (a == "-d" && j + 1 < argc) dev = atoi(argv[++j]);
+                else if (a == "--crack-bench" && j + 1 < argc) {
+                    char* endp = nullptr;
+                    unsigned long long v = strtoull(argv[j + 1], &endp, 10);
+                    if (endp && *endp == '\0' && v > 0) { bench_count = v; j++; }
+                }
+            }
+            // synthetic non-matching target: same fixed patterns cuda_benchmark uses (kernel.cu).
+            Target t;
+            for (int k = 0; k < 8;  k++) t.salt[k] = (uint8_t)(0x11 * k + 1);
+            for (int k = 0; k < 32; k++) t.data[k] = (uint8_t)(7 * k + 3);
+            // synthetic mask: L positions of a 64-symbol charset (n0 = 64), matching the benchmark.
+            // For a fixed-length build (mbcrack_l<N>), L must equal the baked length.
+#ifdef MB_FIXED_LEN
+            const int L = MB_FIXED_LEN;
+#else
+            const int L = 8;
+#endif
+            static const char CS64[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
+            Mask mask; mask.pos.assign(L, std::string(CS64, 64));
+
+            printf("crack-bench: timing REAL cuda_crack over %llu non-matching candidates (L=%d, n0=64)\n",
+                   (unsigned long long)bench_count, L);
+            auto tb0 = std::chrono::steady_clock::now();
+            CrackResult r = cuda_crack(t, mask, 0, bench_count, dev);
+            auto tb1 = std::chrono::steady_clock::now();
+            if (r.error) { fprintf(stderr, "crack-bench: cuda_crack did not complete (see message above)\n"); return 3; }
+            double secs = std::chrono::duration<double>(tb1 - tb0).count();
+            double ghs  = (double)bench_count / (secs > 0 ? secs : 1) / 1e9;
+            printf("\ncrack-bench: elapsed=%.4f s  real throughput=%.3f GH/s  (%.1f MH/s)\n", secs, ghs, ghs * 1000.0);
+            printf("  compare to the kernel-only ceiling: mbcrack --benchmark %llu -d %d\n",
+                   (unsigned long long)bench_count, dev);
+            return 0;
+#else
+            fprintf(stderr, "error: --crack-bench requires the CUDA build (build with USE_CUDA / make)\n");
+            return 2;
+#endif
+        }
+
+        if (argc < 4) { fprintf(stderr, "usage: mbcrack <hash|file> -a 3 <mask> [opts]  |  mbcrack --benchmark [N] [-d dev]  |  mbcrack --crack-bench [N] [-d dev]\n"); return 2; }
 
         std::string hash_arg = argv[1];
         std::string mask_str;

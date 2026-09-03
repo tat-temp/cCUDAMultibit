@@ -14,6 +14,7 @@
 // Build: nvcc -O3 -use_fast_math -DUSE_CUDA -arch=sm_120 -Isrc src/main.cpp src/kernel.cu -o mbcrack
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -211,28 +212,86 @@ CrackResult cuda_crack(const Target& t, const Mask& m,
     const uint64_t base_end   = (skip + count + n0 - 1) / n0;
     const uint64_t n_base     = base_end - base_begin;
 
-    // grid-stride; each launch a chunk of bases so a launch stays sub-second (TDR watchdog).
-    const uint64_t BASE_CHUNK = 1ull << 22;                 // 4M bases/launch (x n0 candidates)
+    // Launch geometry. grid = SMs*32 (an exact multiple of the resident-block count, so no
+    // ragged final generation / tail bubble). Each launch is candidate-budgeted rather than a
+    // fixed base count, so wall-time per launch is ~mask-independent and safely under any TDR
+    // watchdog (WSL2/WDDM applies the Windows ~2 s limit): TARGET_CANDS/n0 bases * n0 ~ 2.1e9
+    // candidates ~ 0.15-0.2 s/launch at ~12 GH/s, holding for n0 from ~10 (?d) to ~95 (?a).
     const int block = MB_THREADS;
     const int grid  = prop.multiProcessorCount * 32;
+    const uint64_t TARGET_CANDS_PER_LAUNCH = 1ull << 31;    // ~2.1e9 candidates/launch
+    uint64_t BASE_CHUNK = TARGET_CANDS_PER_LAUNCH / (uint64_t)n0;
+    if (BASE_CHUNK < 1) BASE_CHUNK = 1;
 
-    for (uint64_t done = 0; done < n_base; done += BASE_CHUNK) {
+    // Host-overlap pipeline (single default stream, depth 2). Per launch i: fire the kernel,
+    // async-snapshot the 4-byte found flag, record an event, then check launch i-1's already-
+    // complete snapshot. Because kernel i is enqueued before we block on i-1's event, the GPU
+    // never drains between launches and the host round trip (found check + next launch) overlaps
+    // kernel i -- matching the back-to-back --benchmark path instead of the old
+    // sync+pageable-readback+printf-per-launch stall. The snapshot only triggers an early stop;
+    // the authoritative full-struct result is read once, after the loop. Single ordered stream =>
+    // no d_res race and today's across-launch (lowest-range-first) determinism is preserved.
+    int*        h_found[2] = { nullptr, nullptr };
+    cudaEvent_t ev[2]      = { nullptr, nullptr };
+    auto cleanup = [&]() {
+        for (int s = 0; s < 2; s++) {
+            if (ev[s])      cudaEventDestroy(ev[s]);
+            if (h_found[s]) cudaFreeHost(h_found[s]);
+        }
+    };
+    for (int s = 0; s < 2; s++) {
+        if (cudaMallocHost(&h_found[s], sizeof(int)) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev[s], cudaEventDisableTiming) != cudaSuccess) {
+            fprintf(stderr, "pinned/event alloc failed\n"); out.error = true; cleanup(); return out;
+        }
+        *h_found[s] = 0;
+    }
+
+    auto last_print = std::chrono::steady_clock::now();
+    bool stop = false;
+    uint64_t launch_i = 0;
+    for (uint64_t done = 0; done < n_base && !stop; done += BASE_CHUNK, launch_i++) {
         const uint64_t this_bases = std::min<uint64_t>(BASE_CHUNK, n_base - done);
-        crack_kernel<<<grid, block>>>(base_begin + done, this_bases);
-        err = cudaGetLastError();       // catches launch-config failures immediately
-        if (err != cudaSuccess) { fprintf(stderr, "kernel launch: %s\n", cudaGetErrorString(err)); out.error = true; break; }
-        err = cudaDeviceSynchronize();  // catches faults during execution
-        if (err != cudaSuccess) { fprintf(stderr, "kernel: %s\n", cudaGetErrorString(err)); out.error = true; break; }
+        const int cur = (int)(launch_i & 1);
 
-        DevResult r; cudaMemcpyFromSymbol(&r, d_res, sizeof(r));
-        if (r.found) {
+        crack_kernel<<<grid, block>>>(base_begin + done, this_bases);
+        err = cudaGetLastError();                              // launch-config failure, immediately
+        if (err != cudaSuccess) { fprintf(stderr, "kernel launch: %s\n", cudaGetErrorString(err)); out.error = true; break; }
+        err = cudaMemcpyFromSymbolAsync(h_found[cur], d_res, sizeof(int), 0, cudaMemcpyDeviceToHost, 0);
+        if (err != cudaSuccess) { fprintf(stderr, "async readback: %s\n", cudaGetErrorString(err)); out.error = true; break; }
+        err = cudaEventRecord(ev[cur], 0);
+        if (err != cudaSuccess) { fprintf(stderr, "event record: %s\n", cudaGetErrorString(err)); out.error = true; break; }
+
+        if (launch_i >= 1) {                                  // check the previous launch, one behind
+            const int prev = (int)((launch_i - 1) & 1);
+            err = cudaEventSynchronize(ev[prev]);             // already complete while this kernel runs -> no GPU stall; also surfaces exec faults
+            if (err != cudaSuccess) { fprintf(stderr, "kernel: %s\n", cudaGetErrorString(err)); out.error = true; break; }
+            if (*h_found[prev]) stop = true;                  // a hit is set; stop issuing (device early-exits the remaining launches)
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - last_print).count() >= 0.25) {  // throttle TTY I/O off the launch seam
+            printf("  ...%.1f%%\r", 100.0 * (double)(done + this_bases) / (double)n_base);
+            fflush(stdout);
+            last_print = now;
+        }
+    }
+
+    // Drain any in-flight launches, then read the authoritative result exactly once.
+    if (!out.error) {
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) { fprintf(stderr, "kernel: %s\n", cudaGetErrorString(err)); out.error = true; }
+    }
+    if (!out.error) {
+        DevResult r;
+        err = cudaMemcpyFromSymbol(&r, d_res, sizeof(r));
+        if (err != cudaSuccess) { fprintf(stderr, "result readback: %s\n", cudaGetErrorString(err)); out.error = true; }
+        else if (r.found) {
             out.found = true; out.index = r.index; out.kind = r.kind; out.pw_len = L;
             for (int i = 0; i < L; i++) out.pw[i] = r.pw[i];
-            break;
         }
-        printf("  ...%.1f%%\r", 100.0 * (double)(done + this_bases) / (double)n_base);
-        fflush(stdout);
     }
+    cleanup();
     return out;
 }
 

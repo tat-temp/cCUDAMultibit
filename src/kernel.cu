@@ -158,6 +158,24 @@ static void upload_tables() {
     cudaMemcpyToSymbol(g_isbox, t.isbox, 256);
 }
 
+// Wave-aligned grid. A "wave" is one full set of resident blocks = SMs * blocksPerSM, where
+// blocksPerSM is the kernel's ACTUAL occupancy (registers + shared), queried at runtime rather
+// than assumed. We size the grid to a whole number of waves so grid % (SMs * blocksPerSM) == 0:
+// the final wave is always 100% full, never a ragged tail that leaves SMs idle. We target the
+// prior ~SMs*32 block count for scheduler elasticity, rounded down to whole waves. The champion
+// is 2 blocks/SM -> 340-block waves -> 16 waves -> grid 5440 on a 170-SM 5090 (identical to the
+// old hard-coded SMs*32); the query keeps it exact for any other occupancy the kernel lands at.
+static int wave_aligned_grid(const cudaDeviceProp& prop, int block) {
+    int blocksPerSM = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSM, crack_kernel, block, 0)
+            != cudaSuccess || blocksPerSM < 1)
+        blocksPerSM = 1;                                  // conservative: 1 wave-unit per SM
+    const int wave  = prop.multiProcessorCount * blocksPerSM;   // resident blocks per full wave
+    int       waves = 32 / blocksPerSM;                         // keep grid ~= the prior SMs*32
+    if (waves < 1) waves = 1;
+    return wave * waves;                                        // exact multiple of wave => 100% wave util
+}
+
 CrackResult cuda_crack(const Target& t, const Mask& m,
                        uint64_t skip, uint64_t count, int device_id)
 {
@@ -212,13 +230,14 @@ CrackResult cuda_crack(const Target& t, const Mask& m,
     const uint64_t base_end   = (skip + count + n0 - 1) / n0;
     const uint64_t n_base     = base_end - base_begin;
 
-    // Launch geometry. grid = SMs*32 (an exact multiple of the resident-block count, so no
-    // ragged final generation / tail bubble). Each launch is candidate-budgeted rather than a
-    // fixed base count, so wall-time per launch is ~mask-independent and safely under any TDR
-    // watchdog (WSL2/WDDM applies the Windows ~2 s limit): TARGET_CANDS/n0 bases * n0 ~ 2.1e9
-    // candidates ~ 0.15-0.2 s/launch at ~12 GH/s, holding for n0 from ~10 (?d) to ~95 (?a).
+    // Launch geometry. grid is wave-aligned (an exact whole number of SMs*blocksPerSM resident-
+    // block waves), so grid % (SMs*blocksPerSM) == 0 and no ragged final wave leaves SMs idle.
+    // Each launch is candidate-budgeted rather than a fixed base count, so wall-time per launch is
+    // ~mask-independent and safely under any TDR watchdog (WSL2/WDDM applies the Windows ~2 s
+    // limit): TARGET_CANDS/n0 bases * n0 ~ 2.1e9 candidates ~ 0.15-0.2 s/launch at ~12 GH/s,
+    // holding for n0 from ~10 (?d) to ~95 (?a).
     const int block = MB_THREADS;
-    const int grid  = prop.multiProcessorCount * 32;
+    const int grid  = wave_aligned_grid(prop, block);
     const uint64_t TARGET_CANDS_PER_LAUNCH = 1ull << 31;    // ~2.1e9 candidates/launch
     uint64_t BASE_CHUNK = TARGET_CANDS_PER_LAUNCH / (uint64_t)n0;
     if (BASE_CHUNK < 1) BASE_CHUNK = 1;
@@ -352,7 +371,7 @@ double cuda_benchmark(int device_id, uint64_t target_candidates)
     cudaMemcpyToSymbol(d_res, &init, sizeof(init));
 
     const int block = MB_THREADS;
-    const int grid  = prop.multiProcessorCount * 32;
+    const int grid  = wave_aligned_grid(prop, block);           // same wave-aligned geometry as cuda_crack
     const uint64_t n_base = (target_candidates + n0 - 1) / n0;   // round up to whole bases
     const uint64_t BASE_CHUNK = 1ull << 22;
 

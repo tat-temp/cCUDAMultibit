@@ -14,7 +14,8 @@
 #   make clean
 #
 # The production fixed-length binaries (mbcrack_l7..l16) ship the measured win: bank-pinned Td0
-# (conflict-free R=1.0 decrypt gathers, -DMB_BANK_PIN) + 2 blocks/SM (__launch_bounds__ minBlocks=2).
+# (conflict-free R=1.0 decrypt gathers, -DMB_BANK_PIN) + 2 blocks/SM (__launch_bounds__ minBlocks=2)
+# + 61-round iv MD5 for the byte0 reject path (-DMB_MD5_TRUNC_IV; ncu-guided aluheavy trim, +0.3%).
 # RTX 5090 (sm_120, 2.55 GHz): ~11.75 GH/s, +14.9% vs the unpinned 1-block baseline, 128 reg / 0 spill,
 # all wallet types, bit-identical to hashcat m22500. The length-agnostic runtime `mbcrack` stays at
 # 1 block/SM (173 reg, would spill at 2). See `make baseline` for the A/B reference.
@@ -116,9 +117,9 @@ $(TARGET): main.o kernel.o
 # --- PRODUCTION fixed-length builds: pin-Td0 (-DMB_BANK_PIN) + 2 blocks/SM (-DMB_MINBLOCKS=2).
 # $* is the length stem, so `make mbcrack_l8` bakes MB_FIXED_LEN=8 (MD5 KDF words constant-fold). ---
 main_l%.o: $(SRC_HOST) $(HDRS)
-	$(NVCC) $(NVCC_FLAGS) -DMB_MINBLOCKS=2 -DMB_BANK_PIN -DMB_FIXED_LEN=$* $(CXXFLAGS) -c $(SRC_HOST) -o $@
+	$(NVCC) $(NVCC_FLAGS) -DMB_MINBLOCKS=2 -DMB_BANK_PIN -DMB_MD5_TRUNC_IV -DMB_FIXED_LEN=$* $(CXXFLAGS) -c $(SRC_HOST) -o $@
 kernel_l%.o: $(SRC_DEV) $(HDRS)
-	$(NVCC) $(NVCC_FLAGS) -DMB_MINBLOCKS=2 -DMB_BANK_PIN -DMB_FIXED_LEN=$* $(CXXFLAGS) -c $(SRC_DEV) -o $@
+	$(NVCC) $(NVCC_FLAGS) -DMB_MINBLOCKS=2 -DMB_BANK_PIN -DMB_MD5_TRUNC_IV -DMB_FIXED_LEN=$* $(CXXFLAGS) -c $(SRC_DEV) -o $@
 mbcrack_l%: main_l%.o kernel_l%.o
 	$(NVCC) $(NVCC_FLAGS) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
@@ -132,9 +133,9 @@ mbcrack_base_l%: main_base_l%.o kernel_base_l%.o
 
 # --- MultiBit-only fast build: -DMB_WALLET_MULTIBIT -DMB_BANK_PIN, minBlocks=1 (127 reg -> 2 blocks). ---
 main_mbpin_l%.o: $(SRC_HOST) $(HDRS)
-	$(NVCC) $(NVCC_FLAGS) -DMB_MINBLOCKS=1 -DMB_WALLET_MULTIBIT -DMB_BANK_PIN -DMB_FIXED_LEN=$* $(CXXFLAGS) -c $(SRC_HOST) -o $@
+	$(NVCC) $(NVCC_FLAGS) -DMB_MINBLOCKS=1 -DMB_WALLET_MULTIBIT -DMB_BANK_PIN -DMB_MD5_TRUNC_IV -DMB_FIXED_LEN=$* $(CXXFLAGS) -c $(SRC_HOST) -o $@
 kernel_mbpin_l%.o: $(SRC_DEV) $(HDRS)
-	$(NVCC) $(NVCC_FLAGS) -DMB_MINBLOCKS=1 -DMB_WALLET_MULTIBIT -DMB_BANK_PIN -DMB_FIXED_LEN=$* $(CXXFLAGS) -c $(SRC_DEV) -o $@
+	$(NVCC) $(NVCC_FLAGS) -DMB_MINBLOCKS=1 -DMB_WALLET_MULTIBIT -DMB_BANK_PIN -DMB_MD5_TRUNC_IV -DMB_FIXED_LEN=$* $(CXXFLAGS) -c $(SRC_DEV) -o $@
 mbcrack_mbpin_l%: main_mbpin_l%.o kernel_mbpin_l%.o
 	$(NVCC) $(NVCC_FLAGS) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 

@@ -242,6 +242,32 @@ CrackResult cuda_crack(const Target& t, const Mask& m,
     uint64_t BASE_CHUNK = TARGET_CANDS_PER_LAUNCH / (uint64_t)n0;
     if (BASE_CHUNK < 1) BASE_CHUNK = 1;
 
+#ifdef MB_NAIVE_HOST
+    // A/B baseline ONLY (pre-5bb0c9b host loop): 4.19M-base chunks + full cudaDeviceSynchronize drain
+    // + synchronous pageable full-struct readback + unthrottled printf/fflush on EVERY launch. Same
+    // (trunc) kernel + grid as the overlap path, so --crack-bench isolates the host-loop change.
+    {
+        const uint64_t NAIVE_CHUNK = 1ull << 22;            // old 4M bases/launch (== --benchmark chunk)
+        for (uint64_t done = 0; done < n_base; done += NAIVE_CHUNK) {
+            const uint64_t this_bases = std::min<uint64_t>(NAIVE_CHUNK, n_base - done);
+            crack_kernel<<<grid, block>>>(base_begin + done, this_bases);
+            err = cudaGetLastError();
+            if (err != cudaSuccess) { fprintf(stderr, "kernel launch: %s\n", cudaGetErrorString(err)); out.error = true; break; }
+            err = cudaDeviceSynchronize();
+            if (err != cudaSuccess) { fprintf(stderr, "kernel: %s\n", cudaGetErrorString(err)); out.error = true; break; }
+            DevResult r; cudaMemcpyFromSymbol(&r, d_res, sizeof(r));
+            if (r.found) {
+                out.found = true; out.index = r.index; out.kind = r.kind; out.pw_len = L;
+                for (int i = 0; i < L; i++) out.pw[i] = r.pw[i];
+                break;
+            }
+            printf("  ...%.1f%%\r", 100.0 * (double)(done + this_bases) / (double)n_base);
+            fflush(stdout);
+        }
+        return out;
+    }
+#endif
+
     // Host-overlap pipeline (single default stream, depth 2). Per launch i: fire the kernel,
     // async-snapshot the 4-byte found flag, record an event, then check launch i-1's already-
     // complete snapshot. Because kernel i is enqueued before we block on i-1's event, the GPU

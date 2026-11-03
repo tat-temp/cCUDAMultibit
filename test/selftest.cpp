@@ -202,6 +202,52 @@ int main() {
         else printf("[ ok ] word MD5 assembly == reference (%d vectors: shapes A/B + edges + random)\n", ntest);
     }
 
+    // ---- 6b. Packed-pw word helpers == d_md5_buildM == reference MD5 (MB_PACK_PW8 path) --------
+    // The fixed-len(8) MultiBit production build feeds MD5 the password as two LE words (pw_w0,
+    // pw_w1) instead of a pw[] byte buffer. Prove the word assemblers produce word-for-word
+    // identical M[16] to d_md5_buildM (and digests to the reference) for both KDF shapes, and
+    // re-establish the TRUNC iv0 invariant (d_md5_compress_word0) on a word-assembled block.
+    {
+        uint32_t seed = 0x0a1b2c3du;
+        auto rnd  = [&]() { seed = seed*1664525u + 1013904223u; return seed; };
+        auto fill = [&](uint8_t* p, int n) { for (int i = 0; i < n; i++) p[i] = (uint8_t)(rnd() >> 24); };
+        auto pack = [](const uint8_t* p) {
+            return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24);
+        };
+        int mism = 0, ntest = 0;
+        uint8_t pw[8], salt[8], d16[16], cat[64], exp[16], got[16];
+        uint32_t Mw[16], Mref[16];
+
+        for (int t = 0; t < 5000; t++) {
+            fill(pw, 8); fill(salt, 8); fill(d16, 16);
+            const uint32_t w0 = pack(pw), w1 = pack(pw + 4);
+            ntest++;
+
+            // Shape A (key1): MD5(pw || salt)
+            d_md5_buildM_key1_w(w0, w1, salt, Mw);
+            d_md5_buildM(pw, 8, salt, 8, nullptr, 0, Mref);
+            if (memcmp(Mw, Mref, sizeof Mw) != 0) { mism++; continue; }
+            d_md5_compress(Mw, got);
+            { int p = 0; for (int i=0;i<8;i++) cat[p++]=pw[i]; for (int i=0;i<8;i++) cat[p++]=salt[i]; md5(cat, p, exp); }
+            if (memcmp(got, exp, 16) != 0) { mism++; continue; }
+
+            // Shape B (key2/iv): MD5(d16 || pw || salt), via buildM_keyed_w and the keyed_w wrapper
+            d_md5_buildM_keyed_w(d16, w0, w1, salt, Mw);
+            d_md5_buildM(d16, 16, pw, 8, salt, 8, Mref);
+            if (memcmp(Mw, Mref, sizeof Mw) != 0) { mism++; continue; }
+            d_md5_keyed_w(d16, w0, w1, salt, got);
+            { int p = 0; for (int i=0;i<16;i++) cat[p++]=d16[i]; for (int i=0;i<8;i++) cat[p++]=pw[i]; for (int i=0;i<8;i++) cat[p++]=salt[i]; md5(cat, p, exp); }
+            if (memcmp(got, exp, 16) != 0) { mism++; continue; }
+
+            // TRUNC iv0 invariant on the word-assembled keyed block: word0 low byte == full digest[0]
+            uint8_t full[16]; d_md5_compress(Mw, full);
+            if ((uint8_t)d_md5_compress_word0(Mw) != full[0]) { mism++; continue; }
+        }
+
+        if (mism) { printf("[FAIL] packed-pw word helpers != reference (%d/%d vectors)\n", mism, ntest); failures++; }
+        else printf("[ ok ] packed-pw word helpers == reference (%d vectors: key1 + keyed + word0)\n", ntest);
+    }
+
     // ---- 7. Device per-candidate pipeline (dev_try_password) == CPU reference (try_password) ----
     // Runs the EXACT device glue on host (via cuda_stub.h): MD5 KDF, AES expand + first-block
     // decrypt, the Step-3 first-byte fast-path reject, and the wallet-structure predicates. The

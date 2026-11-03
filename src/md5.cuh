@@ -16,6 +16,17 @@
   #endif
 #endif
 
+// Packed-pw word path (optimization, ncu-guided): valid ONLY for the fixed-length(==8) MultiBit
+// production build, where the 8-byte password is word-aligned in every KDF message and maps to two
+// whole M-words. It lets crack_kernel carry pw as two u32 registers instead of a pw[] byte array
+// (which, written at a runtime index and address-taken into MD5, is forced to dynamically-indexed
+// LOCAL memory). Every other build (runtime-len, other fixed lengths, multi-type, CPU reference /
+// selftest) keeps the generic byte-pointer path unchanged. The *_w helpers below are compiled
+// unconditionally so the host KAT can prove them bit-identical even when this macro is off.
+#if defined(MB_WALLET_MULTIBIT) && defined(MB_FIXED_LEN) && (MB_FIXED_LEN == 8)
+#  define MB_PACK_PW8 1
+#endif
+
 namespace mb {
 
 MB_MD5_HD __forceinline__ uint32_t drotl(uint32_t x, int c) { return (x << c) | (x >> (32 - c)); }
@@ -122,6 +133,56 @@ MB_MD5_HD inline uint32_t d_md5_compress_word0(const uint32_t M[16])
         A = D; D = C; C = B; B = B + drotl(F, Sh[i]);
     }
     return B + 0x67452301;                          // digest word A (iv[0] = low byte)
+}
+
+// --- Packed-pw message assembly: carry the 8-byte password as two LE-packed u32 words -----------
+// Bit-identical to d_md5_buildM for the two m22500 KDF shapes, but takes pw as words (pw_w0 = bytes
+// 0-3, pw_w1 = bytes 4-7) so the caller never materializes a pw[] byte array (no address-taken,
+// runtime-indexed local buffer). Valid only when pw is 8 bytes and word-aligned in the message
+// (key1: pw@byte0; key2/iv: pw@byte16) so pw occupies 2 whole M-words. salt stays a const-indexed
+// pointer (it lives in constant memory, never local). Compression is reused verbatim. Proven ==
+// the byte path by the selftest word-assembly KAT (Section 6b).
+
+// key1 shape:  M for MD5( pw(8) || salt(8) )          (16 bytes, bit length 128)
+MB_MD5_HD __forceinline__ void d_md5_buildM_key1_w(uint32_t pw_w0, uint32_t pw_w1,
+                                                   const uint8_t* salt, uint32_t M[16])
+{
+    #pragma unroll
+    for (int w = 0; w < 16; w++) M[w] = 0;
+    M[0] = pw_w0;
+    M[1] = pw_w1;
+    M[2] = (uint32_t)salt[0] | ((uint32_t)salt[1]<<8) | ((uint32_t)salt[2]<<16) | ((uint32_t)salt[3]<<24);
+    M[3] = (uint32_t)salt[4] | ((uint32_t)salt[5]<<8) | ((uint32_t)salt[6]<<16) | ((uint32_t)salt[7]<<24);
+    M[4]  = 0x00000080u;   // 0x80 padding terminator at byte 16
+    M[14] = 128u;          // message bit-length (16 bytes * 8)
+}
+
+// key2 / iv shape:  M for MD5( d16(16) || pw(8) || salt(8) )   (32 bytes, bit length 256)
+MB_MD5_HD __forceinline__ void d_md5_buildM_keyed_w(const uint8_t d16[16],
+                                                    uint32_t pw_w0, uint32_t pw_w1,
+                                                    const uint8_t* salt, uint32_t M[16])
+{
+    #pragma unroll
+    for (int w = 0; w < 16; w++) M[w] = 0;
+    #pragma unroll
+    for (int w = 0; w < 4; w++)
+        M[w] = (uint32_t)d16[4*w] | ((uint32_t)d16[4*w+1]<<8)
+             | ((uint32_t)d16[4*w+2]<<16) | ((uint32_t)d16[4*w+3]<<24);
+    M[4] = pw_w0;
+    M[5] = pw_w1;
+    M[6] = (uint32_t)salt[0] | ((uint32_t)salt[1]<<8) | ((uint32_t)salt[2]<<16) | ((uint32_t)salt[3]<<24);
+    M[7] = (uint32_t)salt[4] | ((uint32_t)salt[5]<<8) | ((uint32_t)salt[6]<<16) | ((uint32_t)salt[7]<<24);
+    M[8]  = 0x00000080u;   // 0x80 padding terminator at byte 32
+    M[14] = 256u;          // message bit-length (32 bytes * 8)
+}
+
+// Convenience: key2 digest  out = MD5( d16 || pw || salt ).
+MB_MD5_HD __forceinline__ void d_md5_keyed_w(const uint8_t d16[16], uint32_t pw_w0, uint32_t pw_w1,
+                                             const uint8_t* salt, uint8_t out[16])
+{
+    uint32_t M[16];
+    d_md5_buildM_keyed_w(d16, pw_w0, pw_w1, salt, M);
+    d_md5_compress(M, out);
 }
 
 // Convenience: MD5(a||b||c), total <= 55.

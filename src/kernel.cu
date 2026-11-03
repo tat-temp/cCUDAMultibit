@@ -107,6 +107,50 @@ __global__ void crack_kernel(uint64_t base_begin, uint64_t base_count)
         if (d_res.found) return;
 
         // decode mask positions 1..L-1 from the base index (position 0 varies in the inner loop)
+#ifdef MB_PACK_PW8
+        // Packed-pw (L==8): accumulate positions 1..7 straight into two LE words instead of a
+        // pw[] byte array, so pw is never a runtime-indexed, address-taken LOCAL buffer. Rolled
+        // (unroll 1) keeps the 7 odometer steps scalar -> no register bloat. byte0 stays 0 here;
+        // it varies in the inner loop as the low byte of word0.
+        uint32_t pw_w0 = 0, pw_w1 = 0;
+        uint64_t x = base;
+        #pragma unroll 1
+        for (int i = 1; i < L; i++) {
+            uint32_t k = c_cs_len[i];
+            uint8_t ci = c_cs_data[c_cs_off[i] + (uint32_t)(x % k)];
+            if (i < 4) pw_w0 |= (uint32_t)ci << (8 * i);
+            else       pw_w1 |= (uint32_t)ci << (8 * (i - 4));
+            x /= k;
+        }
+
+        // hoist: build key1's MD5 message once; only M1[0]'s low byte changes per inner step.
+        uint32_t M1[16];
+        d_md5_buildM_key1_w(pw_w0, pw_w1, c_salt, M1);
+        const uint32_t M0base = M1[0] & 0xffffff00u;   // == pw_w0 (byte0 still 0)
+
+        for (uint32_t c0 = 0; c0 < n0; c0++) {
+            const uint8_t ch = c_cs_data[c_cs0_off + c0];
+            const uint32_t w0 = M0base | ch;     // this candidate's pw word0 (byte0 = pw[0] = ch)
+            M1[0] = w0;
+
+            uint8_t d1[16];
+            d_md5_compress(M1, d1);              // key1
+
+            int k = dev_finish_from_key1(d1, c_salt, c_data, w0, pw_w1, tb, threadIdx.x & 31u);
+            if (k) {
+                const uint64_t idx = base * (uint64_t)n0 + c0;
+                if (atomicCAS(&d_res.found, 0, 1) == 0) {
+                    d_res.index = idx; d_res.kind = k;
+                    // unpack the 2 words into global d_res.pw at CONST indices (no local pw[])
+                    d_res.pw[0]=(uint8_t)w0;        d_res.pw[1]=(uint8_t)(w0>>8);
+                    d_res.pw[2]=(uint8_t)(w0>>16);  d_res.pw[3]=(uint8_t)(w0>>24);
+                    d_res.pw[4]=(uint8_t)pw_w1;     d_res.pw[5]=(uint8_t)(pw_w1>>8);
+                    d_res.pw[6]=(uint8_t)(pw_w1>>16);d_res.pw[7]=(uint8_t)(pw_w1>>24);
+                }
+                return;
+            }
+        }
+#else
         uint8_t pw[MB_MAX_LEN];
         uint64_t x = base;
         #pragma unroll 1
@@ -140,6 +184,7 @@ __global__ void crack_kernel(uint64_t base_begin, uint64_t base_count)
                 return;
             }
         }
+#endif
     }
 }
 

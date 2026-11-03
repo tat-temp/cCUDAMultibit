@@ -22,20 +22,36 @@ struct AesShared {
 // Given key1 (16 bytes) already computed, finish the pipeline. Returns WalletKind.
 __device__ inline int dev_finish_from_key1(const uint8_t d1[16],
                                            const uint8_t* salt, const uint8_t* data,
+#ifdef MB_PACK_PW8
+                                           uint32_t pw_w0, uint32_t pw_w1,
+#else
                                            const uint8_t* pw, int pw_len,
+#endif
                                            const AesShared& tb, uint32_t lane = 0)
 {
     uint8_t d2[16], iv[16];
+#ifdef MB_PACK_PW8
+    d_md5_keyed_w(d1, pw_w0, pw_w1, salt, d2);   // key2 = MD5(key1 || pw || salt)
+#else
     d_md5(d1, 16, pw, pw_len, salt, 8, d2);   // key2 = MD5(key1 || pw || salt)
+#endif
 #ifdef MB_MD5_TRUNC_IV
     // iv = MD5(key2 || pw || salt). The byte0 reject (~98%+ of candidates) needs only iv[0], which
     // is the low byte of digest word A -> computable in 61 rounds (see d_md5_compress_word0). The
     // full 16-byte iv is materialized below only on the rare survivor paths that XOR the CBC IV.
     uint32_t Miv[16];
+#ifdef MB_PACK_PW8
+    d_md5_buildM_keyed_w(d2, pw_w0, pw_w1, salt, Miv);
+#else
     d_md5_buildM(d2, 16, pw, pw_len, salt, 8, Miv);
+#endif
     const uint8_t iv0 = (uint8_t)d_md5_compress_word0(Miv);
 #else
+#ifdef MB_PACK_PW8
+    d_md5_keyed_w(d2, pw_w0, pw_w1, salt, iv);   // iv = MD5(key2 || pw || salt)
+#else
     d_md5(d2, 16, pw, pw_len, salt, 8, iv);   // iv   = MD5(key2 || pw || salt)
+#endif
     const uint8_t iv0 = iv[0];
 #endif
 
@@ -140,7 +156,14 @@ __device__ inline int dev_try_password(const uint8_t* salt, const uint8_t* data,
 {
     uint8_t d1[16];
     d_md5(pw, pw_len, salt, 8, nullptr, 0, d1);   // key1 = MD5(pw || salt)
+#ifdef MB_PACK_PW8
+    // Gated build carries pw as 2 words; this stub (selftest/stub only) packs then forwards.
+    const uint32_t w0 = (uint32_t)pw[0] | ((uint32_t)pw[1]<<8) | ((uint32_t)pw[2]<<16) | ((uint32_t)pw[3]<<24);
+    const uint32_t w1 = (uint32_t)pw[4] | ((uint32_t)pw[5]<<8) | ((uint32_t)pw[6]<<16) | ((uint32_t)pw[7]<<24);
+    return dev_finish_from_key1(d1, salt, data, w0, w1, tb, lane);
+#else
     return dev_finish_from_key1(d1, salt, data, pw, pw_len, tb, lane);
+#endif
 }
 
 } // namespace mb
